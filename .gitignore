@@ -1,0 +1,42 @@
+# Byte-compiled / cache files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Virtual environments
+.venv/
+venv/
+env/
+ENV/
+.python-version
+
+# Packaging / build artifacts
+build/
+dist/
+*.egg-info/
+
+# Test / tooling caches
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# IDE and editor settings
+.idea/
+.vscode/
+.freebuff/
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Secrets
+.streamlit/secrets.toml
+.env
+
+# Local data, databases and generated output (not needed to build or run the app)
+*.xlsx
+*.xls
+*.kml
+*.db
+*.db3
+*.sql
