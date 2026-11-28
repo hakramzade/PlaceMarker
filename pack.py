@@ -14,6 +14,7 @@ Outputs:
 """
 
 import base64
+import re
 from pathlib import Path
 
 import requests
@@ -66,8 +67,41 @@ def build_icons_module():
     print(f"icons_data.py written with {len(entries)} icons -> {target}")
 
 
+def check_app_source(*paths):
+    """stlitepack embeds each file in a JS template literal, so some characters break the page."""
+    problems = []
+    for path in paths:
+        src = Path(path).read_text(encoding="utf-8")
+        if "`" in src:
+            problems.append(f"{Path(path).name}: backtick")
+        if "${" in src:
+            problems.append(f"{Path(path).name}: '${{'")
+        for match in re.finditer(r"\\[^\n]", src):
+            problems.append(f"{Path(path).name}: backslash escape {match.group(0)!r}")
+    if problems:
+        raise SystemExit(
+            "Cannot pack: the JS template literal would mangle these characters. "
+            "Use plain strings instead:\n  " + "\n  ".join(sorted(set(problems)))
+        )
+
+
+def verify_packed_app(html_path, entry="app.py"):
+    """Compile the copy of the app that ended up inside the HTML page."""
+    html = Path(html_path).read_text(encoding="utf-8")
+    match = re.search(r'"' + re.escape(entry) + r'": `\n(.*?)\n\s*`', html, re.DOTALL)
+    if not match:
+        print(f"warning: could not find the embedded {entry} to verify")
+        return
+    # stlite runs the script with top-level await, so compile it inside an async def.
+    source = match.group(1)
+    body = "\n".join("    " + line for line in source.splitlines()) or "    pass"
+    compile("async def _stlite_app():\n" + body, entry, "exec")
+    print(f"embedded {entry} compiles cleanly")
+
+
 def main():
     build_icons_module()
+    check_app_source(ROOT / "app.py", ROOT / "icons_data.py")
 
     pack(
         app_file=str(ROOT / "app.py"),
@@ -79,6 +113,8 @@ def main():
         use_raw_api=True,
         print_preview_message=True,
     )
+
+    verify_packed_app(ROOT / "docs" / "index.html")
 
     setup_github_pages(mode="gh-actions", use_docs=True, branch="main", root_dir=str(ROOT))
 

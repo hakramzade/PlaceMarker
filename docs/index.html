@@ -24,7 +24,9 @@
 "app.py": `
 import base64
 import io
+import json
 import os
+import re
 import zipfile
 from pathlib import Path
 
@@ -58,6 +60,133 @@ def load_icons():
         except Exception as e:
             st.error(f"Icon loading error: {e}")
     return icons
+
+
+MAX_VISIBLE_ICONS = 60
+
+
+def icon_stream(data_uri):
+    """Turn a base64 data URI into a BytesIO (st.markdown strips data: image sources)."""
+    if not data_uri:
+        return None
+    try:
+        _, encoded = data_uri.split(",", 1)
+        return io.BytesIO(base64.b64decode(encoded))
+    except Exception:
+        return None
+
+
+def show_icon(icon_name, width=40):
+    """Render an embedded icon through st.image, which always loads data URIs."""
+    data_uri = st.session_state.get('cached_icons_b64', {}).get(icon_name)
+    if not data_uri:
+        st.caption(f"**{icon_name}**" if icon_name else "-")
+        return
+    st.image(icon_stream(data_uri), width=width)
+
+
+def _select_icon(state_key, icon_name):
+    # on_click callback: runs before the rerun, so previews show the new icon at once.
+    st.session_state[state_key] = icon_name
+
+
+def style_to_dict(style):
+    icon = style.get('icon_url') or style.get('icon_file') or ''
+    return {
+        "icon": os.path.basename(str(icon)),
+        "color": style.get('color', '#FFFF00'),
+        "opacity": int(style.get('opacity', 166)),
+        "font_size": round(float(style.get('font_size', 1.0)), 2),
+        "icon_size": round(float(style.get('icon_size', 0.5)), 2),
+    }
+
+
+def styles_to_json():
+    return {
+        "default": style_to_dict(st.session_state.default_style),
+        "categories": {key: style_to_dict(value) for key, value in st.session_state.category_styles.items()},
+    }
+
+
+def _clean_style(entry, icons):
+    """Validate one style object from an imported JSON file."""
+    style = {}
+    problems = []
+
+    icon = entry.get('icon') or entry.get('icon_url') or entry.get('icon_file') or ''
+    if icon:
+        icon = os.path.basename(str(icon))
+        if icons and icon not in icons:
+            problems.append(f"unknown icon '{icon}'")
+        else:
+            style['icon_url'] = f"files/{icon}"
+
+    color = entry.get('color')
+    if isinstance(color, str) and re.fullmatch(r'#[0-9a-fA-F]{6}', color.strip()):
+        style['color'] = color.strip()
+    elif color is not None:
+        problems.append(f"bad color '{color}'")
+
+    for field, low, high, cast in (("opacity", 0, 255, int),
+                                   ("font_size", 0.1, 5.0, float),
+                                   ("icon_size", 0.1, 5.0, float)):
+        value = entry.get(field)
+        if value is None:
+            continue
+        try:
+            style[field] = max(low, min(high, cast(value)))
+        except (TypeError, ValueError):
+            problems.append(f"bad {field} '{value}'")
+
+    return style, problems
+
+
+def apply_styles_json(data):
+    """Merge an imported styles JSON into the session state and return a summary."""
+    if not isinstance(data, dict):
+        raise ValueError("the file must contain a JSON object")
+
+    icons = set(st.session_state.cached_icons)
+    problems = []
+    applied = 0
+
+    default_entry = data.get('default')
+    if isinstance(default_entry, dict):
+        style, issues = _clean_style(default_entry, icons)
+        st.session_state.default_style.update(style)
+        problems += issues
+        applied += 1
+    elif default_entry is not None:
+        problems.append("'default' must be an object")
+
+    categories = data.get('categories')
+    if isinstance(categories, dict):
+        for key, entry in categories.items():
+            if not isinstance(entry, dict):
+                problems.append(f"'{key}' must be an object")
+                continue
+            style, issues = _clean_style(entry, icons)
+            problems += [f"{key}: {issue}" for issue in issues]
+            merged = st.session_state.default_style.copy()
+            merged.update(style)
+            st.session_state.category_styles[str(key)] = merged
+            applied += 1
+    elif categories is not None:
+        problems.append("'categories' must be an object")
+
+    if not applied:
+        raise ValueError("no 'default' or 'categories' style found")
+
+    # Drop picker state so the newly imported icons are shown instead of the old ones.
+    for key in [k for k in list(st.session_state.keys()) if k.startswith('icon_state_')]:
+        del st.session_state[key]
+
+    message = f"Imported {applied} style(s)."
+    if problems:
+        message += " Skipped: " + "; ".join(problems[:8])
+        if len(problems) > 8:
+            message += f" (and {len(problems) - 8} more)"
+    return message
 
 
 # Initialize session state
@@ -348,81 +477,89 @@ elif st.session_state.step == 6:
             for header in st.session_state.category_headers
         }
 
-
     def visual_icon_picker(key_prefix, default_icon):
+        """Icon chooser. Uses no wrapper columns: Streamlit allows only one nesting level."""
         state_key = f"icon_state_{key_prefix}"
         if state_key not in st.session_state:
             st.session_state[state_key] = default_icon
-        current_icon = st.session_state[state_key]
 
-        i_col1, i_col2 = st.columns([1, 4])
-        if current_icon in st.session_state.cached_icons_b64:
-            img_data = st.session_state.cached_icons_b64[current_icon]
-            i_col1.markdown(f'<img src="{img_data}" width="40">', unsafe_allow_html=True)
+        icons = list(st.session_state.cached_icons)
+        current = st.session_state.get(state_key) or default_icon
+        if icons and current not in icons:
+            current = icons[0]
 
-        with i_col2.popover("🖼️ Choose Icon"):
-            if st.session_state.cached_icons:
-                cols = st.columns(5)
-                for i, icon in enumerate(st.session_state.cached_icons):
-                    with cols[i % 5]:
-                        img_data = st.session_state.cached_icons_b64[icon]
-                        st.markdown(f'<img src="{img_data}" width="35">', unsafe_allow_html=True)
-                        # Removed st.rerun() here to prevent closing the dialog automatically
-                        if st.button("Select", key=f"btn_{key_prefix}_{icon}"):
-                            st.session_state[state_key] = icon
-            else:
-                st.warning("No icons embedded and none found in ./files/")
-        return st.session_state[state_key]
+        st.caption(f"Selected icon: **{current}**")
+        show_icon(current, width=48)
+
+        if not icons:
+            st.warning("No icons embedded and none found in ./files/")
+            return current
+
+        query = st.text_input("Find an icon", key=f"icon_filter_{key_prefix}",
+                              placeholder="Type part of a name, e.g. airport, park, museum")
+        matches = [name for name in icons if query.strip().lower() in name.lower()]
+        if not matches:
+            st.caption("No icon matches that text.")
+        else:
+            if len(matches) > MAX_VISIBLE_ICONS:
+                st.caption(f"Showing {MAX_VISIBLE_ICONS} of {len(matches)} matches - refine the text to see the rest.")
+            grid = st.columns(6)
+            for i, name in enumerate(matches[:MAX_VISIBLE_ICONS]):
+                with grid[i % 6]:
+                    show_icon(name, width=32)
+                    st.button(name, key=f"pick_{key_prefix}_{name}", help=name,
+                              on_click=_select_icon, args=(state_key, name))
+        return st.session_state.get(state_key, current)
 
 
     @st.dialog("🎨 Edit Default Style")
     def edit_default_style_dialog():
+        style = st.session_state.default_style
+
+        if st.session_state.cached_icons:
+            curr_icon = os.path.basename(style.get('icon_url', 'blue-pushpin.png'))
+            selected_icon = visual_icon_picker("def", curr_icon)
+            style['icon_url'] = f"files/{selected_icon}"
+        else:
+            style['icon_url'] = st.text_input("Icon URL", style.get('icon_url', ''))
+
         col1, col2 = st.columns(2)
         with col1:
-            st.session_state.default_style['color'] = st.color_picker("Label Color",
-                                                                      st.session_state.default_style.get('color',
-                                                                                                         '#FFFF00'))
-            st.session_state.default_style['opacity'] = st.slider("Label Opacity", 0, 255,
-                                                                  st.session_state.default_style.get('opacity', 166))
-            st.session_state.default_style['font_size'] = st.number_input("Font Scale", 0.1, 5.0,
-                                                                          st.session_state.default_style.get(
-                                                                              'font_size', 1.0), step=0.1)
+            style['color'] = st.color_picker("Label Color", style.get('color', '#FFFF00'))
+            style['opacity'] = st.slider("Label Opacity", 0, 255, int(style.get('opacity', 166)))
         with col2:
-            if st.session_state.cached_icons:
-                curr_icon = os.path.basename(st.session_state.default_style.get('icon_url', 'blue-pushpin.png'))
-                selected_icon = visual_icon_picker("def", curr_icon)
-                st.session_state.default_style['icon_url'] = f"files/{selected_icon}"
-            else:
-                st.session_state.default_style['icon_url'] = st.text_input("Icon URL",
-                                                                           st.session_state.default_style.get(
-                                                                               'icon_url', ''))
-            st.session_state.default_style['icon_size'] = st.number_input("Icon Scale", 0.1, 5.0,
-                                                                          st.session_state.default_style.get(
-                                                                              'icon_size', 0.5), step=0.1)
-        if st.button("💾 Apply Default Changes"):
+            style['font_size'] = st.number_input("Font Scale", 0.1, 5.0,
+                                                 float(style.get('font_size', 1.0)), step=0.1)
+            style['icon_size'] = st.number_input("Icon Scale", 0.1, 5.0,
+                                                 float(style.get('icon_size', 0.5)), step=0.1)
+
+        if st.button("💾 Apply Default Changes", type="primary"):
             st.rerun()
 
 
     @st.dialog("🎨 Edit Category Style")
     def edit_category_style_dialog(style_key, cat, val):
-        style = st.session_state.category_styles.get(style_key, st.session_state.default_style)
+        style = st.session_state.category_styles.get(style_key, st.session_state.default_style.copy())
+        st.caption(f"**{cat}**: {val}")
+
+        if st.session_state.cached_icons:
+            b_icon = os.path.basename(style.get('icon_url', 'blue-pushpin.png'))
+            new_icon = visual_icon_picker(f"cat_{style_key}", b_icon)
+            final_icon_url = f"files/{new_icon}"
+        else:
+            final_icon_url = st.text_input("Icon URL", style.get('icon_url', ''), key=f"i_{style_key}")
+
         fcol1, fcol2 = st.columns(2)
         with fcol1:
             new_color = st.color_picker("Color", style.get('color', '#FFFF00'), key=f"c_{style_key}")
-            new_opac = st.slider("Opacity", 0, 255, style.get('opacity', 166), key=f"o_{style_key}")
-            new_font = st.number_input("Font Scale", 0.1, 5.0, style.get('font_size', 1.0), step=0.1,
-                                       key=f"f_{style_key}")
+            new_opac = st.slider("Opacity", 0, 255, int(style.get('opacity', 166)), key=f"o_{style_key}")
         with fcol2:
-            if st.session_state.cached_icons:
-                b_icon = os.path.basename(style.get('icon_url', 'blue-pushpin.png'))
-                new_icon = visual_icon_picker(f"cat_{style_key}", b_icon)
-                final_icon_url = f"files/{new_icon}"
-            else:
-                final_icon_url = st.text_input("Icon URL", style.get('icon_url', ''), key=f"i_{style_key}")
-            new_isize = st.number_input("Icon Scale", 0.1, 5.0, style.get('icon_size', 0.5), step=0.1,
-                                        key=f"s_{style_key}")
+            new_font = st.number_input("Font Scale", 0.1, 5.0, float(style.get('font_size', 1.0)),
+                                       step=0.1, key=f"f_{style_key}")
+            new_isize = st.number_input("Icon Scale", 0.1, 5.0, float(style.get('icon_size', 0.5)),
+                                        step=0.1, key=f"s_{style_key}")
 
-        if st.button("💾 Save Style for this Category"):
+        if st.button("💾 Save Style for this Category", key=f"save_{style_key}", type="primary"):
             st.session_state.category_styles[style_key] = {
                 'color': new_color, 'opacity': new_opac, 'font_size': new_font,
                 'icon_url': final_icon_url, 'icon_size': new_isize
@@ -436,11 +573,11 @@ elif st.session_state.step == 6:
         edit_default_style_dialog()
 
     saved_def_icon = os.path.basename(st.session_state.default_style.get('icon_url', 'blue-pushpin.png'))
-    if saved_def_icon in st.session_state.cached_icons_b64:
-        img_data = st.session_state.cached_icons_b64[saved_def_icon]
-        col_b.markdown(
-            f"**Current:** <img src='{img_data}' width='25'> <span style='color:{st.session_state.default_style.get('color')}'>Color: {st.session_state.default_style.get('color')}</span>",
-            unsafe_allow_html=True)
+    with col_b:
+        show_icon(saved_def_icon, width=28)
+        st.caption(f"Icon: {saved_def_icon} · Color: {st.session_state.default_style.get('color')} · "
+                   f"Font scale: {st.session_state.default_style.get('font_size')} · "
+                   f"Icon scale: {st.session_state.default_style.get('icon_size')}")
 
     st.divider()
     st.subheader("Category-Specific Styles (Optional)")
@@ -465,22 +602,55 @@ elif st.session_state.step == 6:
     if st.session_state.category_styles:
         st.markdown("### Saved Category Styles")
         for s_key, style in list(st.session_state.category_styles.items()):
-            cat, val = s_key.split('::')
+            cat, val = s_key.split('::', 1)
             col1, col2, col3 = st.columns([1, 4, 1])
 
             saved_icon_name = os.path.basename(style.get('icon_url', ''))
-            if saved_icon_name in st.session_state.cached_icons_b64:
-                img_data = st.session_state.cached_icons_b64[saved_icon_name]
-                col1.markdown(f'<img src="{img_data}" width="35">', unsafe_allow_html=True)
+            with col1:
+                show_icon(saved_icon_name, width=35)
 
-            col2.markdown(f"**{cat}**: {val}<br><span style='color:{style['color']}'>Color: {style['color']}</span>",
-                          unsafe_allow_html=True)
+            col2.markdown(f"**{cat}**: {val}")
+            col2.caption(f"Color: {style.get('color', '#FFFF00')}")
 
             if col3.button("🗑️ Remove", key=f'remove_{s_key}'):
                 del st.session_state.category_styles[s_key]
                 icon_state_key = f"icon_state_cat_{s_key}"
                 if icon_state_key in st.session_state: del st.session_state[icon_state_key]
                 st.rerun()
+
+    st.divider()
+    st.subheader("💾 Style Presets File (JSON)")
+    st.caption("Export the styles you set up, edit the JSON in any text editor, then import it back. "
+               "Category keys look like Type::Park. Only the fields you provide are changed - "
+               "useful on slow machines where clicking through every category is painful. "
+               "make_icon_styles.py can generate a starter file from your spreadsheet categories.")
+
+    import_result = st.session_state.pop('style_import_msg', None)
+    if import_result:
+        level, text = import_result
+        (st.success if level == 'success' else st.error)(text)
+
+    st.download_button(
+        "⬇️ Export styles (JSON)",
+        data=json.dumps(styles_to_json(), indent=2),
+        file_name="icon_styles.json",
+        mime="application/json",
+        key="download_styles_json",
+    )
+
+    style_file = st.file_uploader("Import styles JSON", type=["json"], key="style_json_upload")
+    if style_file is not None:
+        signature = (style_file.name, style_file.size)
+        if st.session_state.get('style_json_signature') != signature:
+            st.session_state.style_json_signature = signature
+            try:
+                raw_styles = json.loads(style_file.getvalue().decode('utf-8-sig'))
+                message = apply_styles_json(raw_styles)
+            except (ValueError, UnicodeDecodeError) as e:
+                st.session_state.style_import_msg = ('error', f"Import failed: {e}")
+            else:
+                st.session_state.style_import_msg = ('success', message)
+            st.rerun()
 
     st.divider()
     c1, c2 = st.columns(2)
